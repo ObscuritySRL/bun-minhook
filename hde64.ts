@@ -139,3 +139,356 @@ export function createHde64Result(): Hde64Result {
 		sibScale: 0,
 	};
 }
+
+function readUint16LE(data: Uint8Array, offset: number): number {
+	return data[offset]! | (data[offset + 1]! << 8);
+}
+
+function readUint32LE(data: Uint8Array, offset: number): number {
+	return (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
+}
+
+function readUint64LE(data: Uint8Array, offset: number): bigint {
+	const low = BigInt(readUint32LE(data, offset));
+	const high = BigInt(readUint32LE(data, offset + 4));
+	return low | (high << 32n);
+}
+
+export function hde64Decode(code: Uint8Array, offset = 0): Hde64Result {
+	const hs = createHde64Result();
+	let p = offset;
+	let c: number;
+	let pref = 0;
+	let htOffset = 0;
+	let op64 = 0;
+	let dispSize = 0;
+
+	// Parse prefixes (max 16)
+	let prefixDone = false;
+	for (let x = 16; x > 0 && !prefixDone; x--) {
+		c = code[p++]!;
+		switch (c) {
+			case 0xf3:
+				pref |= PRE_F3;
+				break;
+			case 0xf2:
+				pref |= PRE_F2;
+				break;
+			case 0xf0:
+				pref |= PRE_LOCK;
+				break;
+			case 0x26: case 0x2e: case 0x36:
+			case 0x3e: case 0x64: case 0x65:
+				pref |= PRE_SEG;
+				break;
+			case 0x66:
+				pref |= PRE_66;
+				break;
+			case 0x67:
+				pref |= PRE_67;
+				break;
+			default:
+				prefixDone = true;
+				break;
+		}
+	}
+
+	hs.flags = (pref << 23) >>> 0;
+
+	if (!pref) pref |= PRE_NONE;
+
+	// REX prefix
+	let errorOpcode = false;
+	if ((c! & 0xf0) === 0x40) {
+		hs.flags |= F_PREFIX_REX;
+		hs.rex = c!;
+		hs.rexW = (c! & 0xf) >> 3;
+		if (hs.rexW && (code[p]! & 0xf8) === 0xb8) op64++;
+		hs.rexR = (c! & 7) >> 2;
+		hs.rexX = (c! & 3) >> 1;
+		hs.rexB = c! & 1;
+		c = code[p++]!;
+		if ((c & 0xf0) === 0x40) {
+			errorOpcode = true;
+		}
+	}
+
+	// Opcode
+	let opcode: number;
+	if (!errorOpcode) {
+		hs.opcode = c!;
+		if (c! === 0x0f) {
+			c = code[p++]!;
+			hs.opcode2 = c;
+			htOffset = DELTA_OPCODES;
+		} else if (c! >= 0xa0 && c! <= 0xa3) {
+			op64++;
+			if (pref & PRE_67) pref |= PRE_66;
+			else pref &= ~PRE_66;
+		}
+	}
+
+	opcode = c!;
+	const tableIndex = hde64Table[htOffset + (opcode >>> 2)]!;
+	let cflags = hde64Table[tableIndex + (opcode & 3)]!;
+
+	if (cflags === C_ERROR || errorOpcode) {
+		hs.flags |= F_ERROR | F_ERROR_OPCODE;
+		cflags = 0;
+		if ((opcode & ~2) === 0x24) cflags++;
+	}
+
+	// Group handling
+	let x = 0;
+	if (cflags & C_GROUP) {
+		const groupOffset = htOffset + (cflags & 0x7f);
+		const t = readUint16LE(hde64Table, groupOffset);
+		cflags = t & 0xff;
+		x = (t >> 8) & 0xff;
+	}
+
+	// Prefix validation for two-byte opcodes
+	if (hs.opcode2) {
+		const prefHtOffset = DELTA_PREFIXES;
+		const prefTableIndex = hde64Table[prefHtOffset + (opcode >>> 2)]!;
+		if (hde64Table[prefTableIndex + (opcode & 3)]! & pref)
+			hs.flags |= F_ERROR | F_ERROR_OPCODE;
+	}
+
+	// ModR/M processing
+	let mMod = 0, mReg = 0, mRm = 0;
+	let errorOperand = false;
+
+	if (cflags & C_MODRM) {
+		hs.flags |= F_MODRM;
+		c = code[p++]!;
+		hs.modrm = c;
+		hs.modrmMod = mMod = c >> 6;
+		hs.modrmRm = mRm = c & 7;
+		hs.modrmReg = mReg = (c & 0x3f) >> 3;
+
+		if (x && ((x << mReg) & 0x80))
+			hs.flags |= F_ERROR | F_ERROR_OPCODE;
+
+		// FPU opcode validation
+		if (!hs.opcode2 && opcode >= 0xd9 && opcode <= 0xdf) {
+			let t = opcode - 0xd9;
+			if (mMod === 3) {
+				t = (hde64Table[DELTA_FPU_MODRM + t * 8 + mReg]! << mRm) & 0xff;
+			} else {
+				t = (hde64Table[DELTA_FPU_REG + t]! << mReg) & 0xff;
+			}
+			if (t & 0x80) hs.flags |= F_ERROR | F_ERROR_OPCODE;
+		}
+
+		// LOCK prefix validation
+		if (pref & PRE_LOCK) {
+			if (mMod === 3) {
+				hs.flags |= F_ERROR | F_ERROR_LOCK;
+			} else {
+				let lockHtOffset: number;
+				let tableEnd: number;
+				let op = opcode;
+				if (hs.opcode2) {
+					lockHtOffset = DELTA_OP2_LOCK_OK;
+					tableEnd = lockHtOffset + (DELTA_OP_ONLY_MEM - DELTA_OP2_LOCK_OK);
+				} else {
+					lockHtOffset = DELTA_OP_LOCK_OK;
+					tableEnd = lockHtOffset + (DELTA_OP2_LOCK_OK - DELTA_OP_LOCK_OK);
+					op &= ~1;
+				}
+				let lockError = true;
+				for (let i = lockHtOffset; i < tableEnd; i += 2) {
+					if (hde64Table[i]! === op) {
+						if (!((hde64Table[i + 1]! << mReg) & 0x80)) lockError = false;
+						break;
+					}
+				}
+				if (lockError) hs.flags |= F_ERROR | F_ERROR_LOCK;
+			}
+		}
+
+		// Operand validation for two-byte opcodes
+		if (hs.opcode2) {
+			switch (opcode) {
+				case 0x20: case 0x22:
+					mMod = 3;
+					if (mReg > 4 || mReg === 1) errorOperand = true;
+					break;
+				case 0x21: case 0x23:
+					mMod = 3;
+					if (mReg === 4 || mReg === 5) errorOperand = true;
+					break;
+			}
+		} else {
+			switch (opcode) {
+				case 0x8c:
+					if (mReg > 5) errorOperand = true;
+					break;
+				case 0x8e:
+					if (mReg === 1 || mReg > 5) errorOperand = true;
+					break;
+			}
+		}
+
+		// Memory-only operand validation
+		if (!errorOperand) {
+			if (mMod === 3) {
+				let memHtOffset: number;
+				let memTableEnd: number;
+				if (hs.opcode2) {
+					memHtOffset = DELTA_OP2_ONLY_MEM;
+					memTableEnd = hde64Table.length;
+				} else {
+					memHtOffset = DELTA_OP_ONLY_MEM;
+					memTableEnd = DELTA_OP2_ONLY_MEM;
+				}
+				for (let i = memHtOffset; i < memTableEnd; i += 3) {
+					if (hde64Table[i]! === opcode) {
+						if ((hde64Table[i + 1]! & pref) && !((hde64Table[i + 2]! << mReg) & 0x80))
+							errorOperand = true;
+						break;
+					}
+				}
+			} else if (hs.opcode2) {
+				switch (opcode) {
+					case 0x50: case 0xd7: case 0xf7:
+						if (pref & (PRE_NONE | PRE_66)) errorOperand = true;
+						break;
+					case 0xd6:
+						if (pref & (PRE_F2 | PRE_F3)) errorOperand = true;
+						break;
+					case 0xc5:
+						errorOperand = true;
+						break;
+				}
+			}
+		}
+
+		if (errorOperand) hs.flags |= F_ERROR | F_ERROR_OPERAND;
+
+		// SIB and displacement — read the next byte (ModR/M's "c" in original is already consumed)
+		c = code[p++]!;
+		if (mReg <= 1) {
+			if (opcode === 0xf6) cflags |= C_IMM8;
+			else if (opcode === 0xf7) cflags |= C_IMM_P66;
+		}
+
+		switch (mMod) {
+			case 0:
+				if (pref & PRE_67) {
+					if (mRm === 6) dispSize = 2;
+				} else {
+					if (mRm === 5) dispSize = 4;
+				}
+				break;
+			case 1:
+				dispSize = 1;
+				break;
+			case 2:
+				dispSize = 2;
+				if (!(pref & PRE_67)) dispSize <<= 1;
+				break;
+		}
+
+		if (mMod !== 3 && mRm === 4) {
+			hs.flags |= F_SIB;
+			p++;
+			hs.sib = c;
+			hs.sibScale = c >> 6;
+			hs.sibIndex = (c & 0x3f) >> 3;
+			hs.sibBase = c & 7;
+			if (hs.sibBase === 5 && !(mMod & 1)) dispSize = 4;
+		}
+
+		p--;
+		switch (dispSize) {
+			case 1:
+				hs.flags |= F_DISP8;
+				hs.displacement8 = code[p]!;
+				break;
+			case 2:
+				hs.flags |= F_DISP16;
+				hs.displacement16 = readUint16LE(code, p);
+				break;
+			case 4:
+				hs.flags |= F_DISP32;
+				hs.displacement32 = readUint32LE(code, p);
+				break;
+		}
+		p += dispSize;
+	} else if (pref & PRE_LOCK) {
+		hs.flags |= F_ERROR | F_ERROR_LOCK;
+	}
+
+	// Immediate value processing.
+	// The C code uses gotos (disasm_done, rel32_ok, imm16_ok) for control flow.
+	// disasm_done: skip all remaining immediate processing.
+	// rel32_ok: jump to the C_REL32 body, skipping C_IMM16/C_IMM8.
+	// imm16_ok: jump to the C_IMM16 body, then fall through to C_IMM8 and C_REL*.
+	let disasmDone = false;
+
+	if (cflags & C_IMM_P66) {
+		if (cflags & C_REL32) {
+			if (pref & PRE_66) {
+				// goto disasm_done after setting IMM16 | RELATIVE
+				hs.flags |= F_IMM16 | F_RELATIVE;
+				hs.immediate16 = readUint16LE(code, p);
+				p += 2;
+				disasmDone = true;
+			} else {
+				// goto rel32_ok — process rel32 then done
+				hs.flags |= F_IMM32 | F_RELATIVE;
+				hs.immediate32 = readUint32LE(code, p);
+				p += 4;
+				disasmDone = true;
+			}
+		}
+		if (!disasmDone) {
+			if (op64) {
+				hs.flags |= F_IMM64;
+				hs.immediate64 = readUint64LE(code, p);
+				p += 8;
+			} else if (!(pref & PRE_66)) {
+				hs.flags |= F_IMM32;
+				hs.immediate32 = readUint32LE(code, p);
+				p += 4;
+			} else {
+				// goto imm16_ok — inline the C_IMM16 body, then fall through
+				hs.flags |= F_IMM16;
+				hs.immediate16 = readUint16LE(code, p);
+				p += 2;
+			}
+		}
+	}
+
+	if (!disasmDone) {
+		if (cflags & C_IMM16) {
+			hs.flags |= F_IMM16;
+			hs.immediate16 = readUint16LE(code, p);
+			p += 2;
+		}
+		if (cflags & C_IMM8) {
+			hs.flags |= F_IMM8;
+			hs.immediate8 = code[p++]!;
+		}
+
+		if (cflags & C_REL32) {
+			hs.flags |= F_IMM32 | F_RELATIVE;
+			hs.immediate32 = readUint32LE(code, p);
+			p += 4;
+		} else if (cflags & C_REL8) {
+			hs.flags |= F_IMM8 | F_RELATIVE;
+			hs.immediate8 = code[p++]!;
+		}
+	}
+
+	// Calculate length
+	hs.length = p - offset;
+	if (hs.length > 15) {
+		hs.flags |= F_ERROR | F_ERROR_LENGTH;
+		hs.length = 15;
+	}
+
+	return hs;
+}
