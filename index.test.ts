@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
 	Status,
 	applyQueued,
@@ -13,6 +13,15 @@ import {
 	statusToString,
 	uninitialize,
 } from "./index.ts";
+import { getIsInitialized, resetHooks, setIsInitialized } from "./hook.ts";
+
+afterEach(() => {
+	if (getIsInitialized()) {
+		uninitialize();
+	}
+	resetHooks();
+	setIsInitialized(false);
+});
 
 describe("index exports", () => {
 	test("re-exports Status enum", () => {
@@ -39,11 +48,11 @@ describe("index exports", () => {
 });
 
 describe("stub return values", () => {
-	test("initialize() returns NotInitialized", () => {
-		expect(initialize()).toBe(Status.NotInitialized);
+	test("initialize() returns Ok", () => {
+		expect(initialize()).toBe(Status.Ok);
 	});
 
-	test("uninitialize() returns NotInitialized", () => {
+	test("uninitialize() returns NotInitialized when not initialized", () => {
 		expect(uninitialize()).toBe(Status.NotInitialized);
 	});
 

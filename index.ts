@@ -1,7 +1,18 @@
 export { Status, statusToString } from "./status.ts";
 export type { Hde64Result, HookEntry, MemoryBlock, SuspendedThread, TrampolineInfo } from "./types.ts";
 
+import { initializeBuffer, uninitializeBuffer } from "./buffer.ts";
+import {
+	enableHookLowLevel,
+	enterSpinLock,
+	getHooks,
+	getIsInitialized,
+	leaveSpinLock,
+	resetHooks,
+	setIsInitialized,
+} from "./hook.ts";
 import { Status } from "./status.ts";
+import { freeze, unfreeze } from "./thread.ts";
 
 interface CreateHookResult {
 	original: bigint | null;
@@ -12,6 +23,33 @@ interface CreateHookApiResult {
 	original: bigint | null;
 	status: Status;
 	target: bigint | null;
+}
+
+function enableAllHooksLowLevel(enable: boolean): Status {
+	const hooks = getHooks();
+	let first = -1;
+
+	for (let i = 0; i < hooks.length; i++) {
+		if (hooks[i]!.isEnabled !== enable) {
+			first = i;
+			break;
+		}
+	}
+
+	if (first === -1) return Status.Ok;
+
+	const suspended = freeze(hooks, enable ? "enable" : "disable");
+
+	let status = Status.Ok;
+	for (let i = first; i < hooks.length; i++) {
+		if (hooks[i]!.isEnabled !== enable) {
+			status = enableHookLowLevel(hooks[i]!, enable);
+			if (status !== Status.Ok) break;
+		}
+	}
+
+	unfreeze(suspended);
+	return status;
 }
 
 /**
@@ -70,7 +108,19 @@ export function enableHook(target: bigint | null): Status {
  * Initialize the hooking library. Must be called before any other function.
  */
 export function initialize(): Status {
-	return Status.NotInitialized;
+	enterSpinLock();
+
+	let status: Status;
+	if (!getIsInitialized()) {
+		initializeBuffer();
+		setIsInitialized(true);
+		status = Status.Ok;
+	} else {
+		status = Status.AlreadyInitialized;
+	}
+
+	leaveSpinLock();
+	return status;
 }
 
 /**
@@ -104,5 +154,20 @@ export function removeHook(target: bigint): Status {
  * Uninitialize the hooking library, disabling and removing all hooks.
  */
 export function uninitialize(): Status {
-	return Status.NotInitialized;
+	enterSpinLock();
+
+	let status: Status;
+	if (getIsInitialized()) {
+		status = enableAllHooksLowLevel(false);
+		if (status === Status.Ok) {
+			uninitializeBuffer();
+			resetHooks();
+			setIsInitialized(false);
+		}
+	} else {
+		status = Status.NotInitialized;
+	}
+
+	leaveSpinLock();
+	return status;
 }
