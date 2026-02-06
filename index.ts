@@ -24,12 +24,12 @@ import { createTrampoline } from "./trampoline.ts";
 import type { HookEntry } from "./types.ts";
 import { JMP_REL_SHORT_SIZE, JMP_REL_SIZE } from "./types.ts";
 
-interface CreateHookResult {
+export interface CreateHookResult {
 	original: bigint | null;
 	status: Status;
 }
 
-interface CreateHookApiResult {
+export interface CreateHookApiResult {
 	original: bigint | null;
 	status: Status;
 	target: bigint | null;
