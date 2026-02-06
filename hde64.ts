@@ -230,7 +230,7 @@ export function hde64Decode(code: Uint8Array, offset = 0): Hde64Result {
 
 	opcode = c!;
 	const tableIndex = hde64Table[htOffset + (opcode >>> 2)]!;
-	let cflags = hde64Table[tableIndex + (opcode & 3)]!;
+	let cflags = hde64Table[htOffset + tableIndex + (opcode & 3)]!;
 
 	if (cflags === C_ERROR || errorOpcode) {
 		hs.flags |= F_ERROR | F_ERROR_OPCODE;
@@ -251,7 +251,7 @@ export function hde64Decode(code: Uint8Array, offset = 0): Hde64Result {
 	if (hs.opcode2) {
 		const prefHtOffset = DELTA_PREFIXES;
 		const prefTableIndex = hde64Table[prefHtOffset + (opcode >>> 2)]!;
-		if (hde64Table[prefTableIndex + (opcode & 3)]! & pref)
+		if (hde64Table[prefHtOffset + prefTableIndex + (opcode & 3)]! & pref)
 			hs.flags |= F_ERROR | F_ERROR_OPCODE;
 	}
 
