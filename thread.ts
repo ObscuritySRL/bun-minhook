@@ -1,9 +1,9 @@
-import { ptr } from "bun:ffi";
+import { ptr } from 'bun:ffi';
 
-import Kernel32 from "bun-kernel32";
+import Kernel32 from 'bun-kernel32';
 
-import type { HookEntry, SuspendedThread } from "./types.ts";
-import { JMP_REL_SIZE, THREAD_ACCESS } from "./types.ts";
+import type { HookEntry, SuspendedThread } from './types.ts';
+import { JMP_REL_SIZE, THREAD_ACCESS } from './types.ts';
 
 // TH32CS_SNAPTHREAD flag for CreateToolhelp32Snapshot
 const TH32CS_SNAPTHREAD = 0x00000004;
@@ -38,119 +38,112 @@ const INVALID_HANDLE_VALUE = 0xffffffffffffffffn;
 const SUSPEND_FAILED = 0xffffffff;
 
 export function enumerateThreads(): number[] {
-	const currentProcessId = Kernel32.GetCurrentProcessId();
-	const currentThreadId = Kernel32.GetCurrentThreadId();
+  const currentProcessId = Kernel32.GetCurrentProcessId();
+  const currentThreadId = Kernel32.GetCurrentThreadId();
 
-	const snapshot = Kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-	if (snapshot === INVALID_HANDLE_VALUE || snapshot === 0n) return [];
+  const snapshot = Kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snapshot === INVALID_HANDLE_VALUE || snapshot === 0n) return [];
 
-	const threadIds: number[] = [];
+  const threadIds: number[] = [];
 
-	threadEntryView.setUint32(0, THREADENTRY32_SIZE, true);
+  threadEntryView.setUint32(0, THREADENTRY32_SIZE, true);
 
-	if (Kernel32.Thread32First(snapshot, threadEntryPointer)) {
-		do {
-			const ownerProcessId = threadEntryView.getUint32(12, true);
-			const threadId = threadEntryView.getUint32(8, true);
+  if (Kernel32.Thread32First(snapshot, threadEntryPointer)) {
+    do {
+      const ownerProcessId = threadEntryView.getUint32(12, true);
+      const threadId = threadEntryView.getUint32(8, true);
 
-			if (ownerProcessId === currentProcessId && threadId !== currentThreadId) {
-				threadIds.push(threadId);
-			}
-		} while (Kernel32.Thread32Next(snapshot, threadEntryPointer));
-	}
+      if (ownerProcessId === currentProcessId && threadId !== currentThreadId) {
+        threadIds.push(threadId);
+      }
+    } while (Kernel32.Thread32Next(snapshot, threadEntryPointer));
+  }
 
-	Kernel32.CloseHandle(snapshot);
+  Kernel32.CloseHandle(snapshot);
 
-	return threadIds;
+  return threadIds;
 }
 
 function findNewIp(hook: HookEntry, instructionPointer: bigint): bigint {
-	for (let i = 0; i < hook.instructionCount; i++) {
-		if (instructionPointer === hook.targetAddress + BigInt(hook.oldInstructionPointers[i]!)) {
-			return hook.trampolineAddress + BigInt(hook.newInstructionPointers[i]!);
-		}
-	}
-	return 0n;
+  for (let i = 0; i < hook.instructionCount; i++) {
+    if (instructionPointer === hook.targetAddress + BigInt(hook.oldInstructionPointers[i]!)) {
+      return hook.trampolineAddress + BigInt(hook.newInstructionPointers[i]!);
+    }
+  }
+  return 0n;
 }
 
 function findOldIp(hook: HookEntry, instructionPointer: bigint): bigint {
-	// Check hot patch area
-	if (hook.patchAbove && instructionPointer === hook.targetAddress - BigInt(JMP_REL_SIZE)) {
-		return hook.targetAddress;
-	}
+  // Check hot patch area
+  if (hook.patchAbove && instructionPointer === hook.targetAddress - BigInt(JMP_REL_SIZE)) {
+    return hook.targetAddress;
+  }
 
-	// Check instruction boundaries in trampoline
-	for (let i = 0; i < hook.instructionCount; i++) {
-		if (instructionPointer === hook.trampolineAddress + BigInt(hook.newInstructionPointers[i]!)) {
-			return hook.targetAddress + BigInt(hook.oldInstructionPointers[i]!);
-		}
-	}
+  // Check instruction boundaries in trampoline
+  for (let i = 0; i < hook.instructionCount; i++) {
+    if (instructionPointer === hook.trampolineAddress + BigInt(hook.newInstructionPointers[i]!)) {
+      return hook.targetAddress + BigInt(hook.oldInstructionPointers[i]!);
+    }
+  }
 
-	// Check relay function (x64: detourAddress is the relay target)
-	if (instructionPointer === hook.detourAddress) {
-		return hook.targetAddress;
-	}
+  // Check relay function (x64: detourAddress is the relay target)
+  if (instructionPointer === hook.detourAddress) {
+    return hook.targetAddress;
+  }
 
-	return 0n;
+  return 0n;
 }
 
-function processThreadIps(
-	threadHandle: bigint,
-	hooks: HookEntry[],
-	action: "apply_queued" | "disable" | "enable",
-): void {
-	contextView.setUint32(CONTEXT_FLAGS_OFFSET, CONTEXT_CONTROL, true);
+function processThreadIps(threadHandle: bigint, hooks: HookEntry[], action: 'apply_queued' | 'disable' | 'enable'): void {
+  contextView.setUint32(CONTEXT_FLAGS_OFFSET, CONTEXT_CONTROL, true);
 
-	if (!Kernel32.GetThreadContext(threadHandle, contextPointer)) return;
+  if (!Kernel32.GetThreadContext(threadHandle, contextPointer)) return;
 
-	const instructionPointer = contextView.getBigUint64(CONTEXT_RIP_OFFSET, true);
+  const instructionPointer = contextView.getBigUint64(CONTEXT_RIP_OFFSET, true);
 
-	for (const hook of hooks) {
-		const enable = action === "apply_queued" ? hook.queueEnable : action === "enable";
-		if (hook.isEnabled === enable) continue;
+  for (const hook of hooks) {
+    const enable = action === 'apply_queued' ? hook.queueEnable : action === 'enable';
+    if (hook.isEnabled === enable) continue;
 
-		let newIp: bigint;
-		if (enable) {
-			newIp = findNewIp(hook, instructionPointer);
-		} else {
-			newIp = findOldIp(hook, instructionPointer);
-		}
+    let newIp: bigint;
+    if (enable) {
+      newIp = findNewIp(hook, instructionPointer);
+    } else {
+      newIp = findOldIp(hook, instructionPointer);
+    }
 
-		if (newIp !== 0n) {
-			contextView.setBigUint64(CONTEXT_RIP_OFFSET, newIp, true);
-			Kernel32.SetThreadContext(threadHandle, contextPointer);
-			break;
-		}
-	}
+    if (newIp !== 0n) {
+      contextView.setBigUint64(CONTEXT_RIP_OFFSET, newIp, true);
+      Kernel32.SetThreadContext(threadHandle, contextPointer);
+      break;
+    }
+  }
 }
 
-export function freeze(
-	hooks: HookEntry[],
-	action: "apply_queued" | "disable" | "enable",
-): SuspendedThread[] {
-	const threadIds = enumerateThreads();
-	const suspended: SuspendedThread[] = [];
+export function freeze(hooks: HookEntry[], action: 'apply_queued' | 'disable' | 'enable'): SuspendedThread[] {
+  const threadIds = enumerateThreads();
+  const suspended: SuspendedThread[] = [];
 
-	for (const threadId of threadIds) {
-		const handle = Kernel32.OpenThread(THREAD_ACCESS, 0, threadId);
-		if (handle === 0n) continue;
+  for (const threadId of threadIds) {
+    const handle = Kernel32.OpenThread(THREAD_ACCESS, 0, threadId);
+    if (handle === 0n) continue;
 
-		const previousSuspendCount = Kernel32.SuspendThread(handle);
-		if (previousSuspendCount === SUSPEND_FAILED) {
-			Kernel32.CloseHandle(handle);
-			continue;
-		}
+    const previousSuspendCount = Kernel32.SuspendThread(handle);
+    if (previousSuspendCount === SUSPEND_FAILED) {
+      Kernel32.CloseHandle(handle);
+      continue;
+    }
 
-		processThreadIps(handle, hooks, action);
-		suspended.push({ handle, threadId });
-	}
+    processThreadIps(handle, hooks, action);
+    suspended.push({ handle, threadId });
+  }
 
-	return suspended;
+  return suspended;
 }
 
 export function unfreeze(suspended: SuspendedThread[]): void {
-	for (const thread of suspended) {
-		Kernel32.ResumeThread(thread.handle);
-		Kernel32.CloseHandle(thread.handle);
-	}
+  for (const thread of suspended) {
+    Kernel32.ResumeThread(thread.handle);
+    Kernel32.CloseHandle(thread.handle);
+  }
 }
