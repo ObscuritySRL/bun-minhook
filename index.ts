@@ -1,7 +1,9 @@
 export { Status, statusToString } from "./status.ts";
 export type { Hde64Result, HookEntry, MemoryBlock, SuspendedThread, TrampolineInfo } from "./types.ts";
 
-import { toArrayBuffer } from "bun:ffi";
+import { ptr, toArrayBuffer } from "bun:ffi";
+
+import Kernel32 from "bun-kernel32";
 
 import { allocateBuffer, freeBuffer, initializeBuffer, isExecutableAddress, uninitializeBuffer } from "./buffer.ts";
 import {
@@ -33,6 +35,14 @@ interface CreateHookApiResult {
 	target: bigint | null;
 }
 
+function encodeWideString(value: string): Buffer {
+	const buf = Buffer.alloc((value.length + 1) * 2);
+	for (let i = 0; i < value.length; i++) {
+		buf.writeUInt16LE(value.charCodeAt(i), i * 2);
+	}
+	return buf;
+}
+
 function enableAllHooksLowLevel(enable: boolean): Status {
 	const hooks = getHooks();
 	let first = -1;
@@ -57,6 +67,32 @@ function enableAllHooksLowLevel(enable: boolean): Status {
 	}
 
 	unfreeze(suspended);
+	return status;
+}
+
+function queueHook(target: bigint | null, queueEnable: boolean): Status {
+	enterSpinLock();
+
+	let status: Status;
+	if (!getIsInitialized()) {
+		status = Status.NotInitialized;
+	} else if (target === null) {
+		const hooks = getHooks();
+		for (const hook of hooks) {
+			hook.queueEnable = queueEnable;
+		}
+		status = Status.Ok;
+	} else {
+		const hook = findHookEntry(target);
+		if (hook === null) {
+			status = Status.NotCreated;
+		} else {
+			hook.queueEnable = queueEnable;
+			status = Status.Ok;
+		}
+	}
+
+	leaveSpinLock();
 	return status;
 }
 
@@ -90,7 +126,42 @@ function setHookEnabled(target: bigint | null, enable: boolean): Status {
  * Suspends all threads once, applies all pending changes, then resumes.
  */
 export function applyQueued(): Status {
-	return Status.NotInitialized;
+	enterSpinLock();
+
+	let status: Status;
+	if (!getIsInitialized()) {
+		status = Status.NotInitialized;
+	} else {
+		const hooks = getHooks();
+		let first = -1;
+
+		for (let i = 0; i < hooks.length; i++) {
+			if (hooks[i]!.isEnabled !== hooks[i]!.queueEnable) {
+				first = i;
+				break;
+			}
+		}
+
+		if (first === -1) {
+			status = Status.Ok;
+		} else {
+			const suspended = freeze(hooks, "apply_queued");
+			status = Status.Ok;
+
+			for (let i = first; i < hooks.length; i++) {
+				const hook = hooks[i]!;
+				if (hook.isEnabled !== hook.queueEnable) {
+					status = enableHookLowLevel(hook, hook.queueEnable);
+					if (status !== Status.Ok) break;
+				}
+			}
+
+			unfreeze(suspended);
+		}
+	}
+
+	leaveSpinLock();
+	return status;
 }
 
 /**
@@ -163,10 +234,21 @@ export function createHook(target: bigint, detour: bigint): CreateHookResult {
  * @returns The status code, trampoline address, and resolved target address.
  */
 export function createHookApi(moduleName: string, functionName: string, detour: bigint): CreateHookApiResult {
-	void moduleName;
-	void functionName;
-	void detour;
-	return { original: null, status: Status.NotInitialized, target: null };
+	const wideModuleName = encodeWideString(moduleName);
+	const moduleHandle = Kernel32.GetModuleHandleW(ptr(wideModuleName));
+	if (moduleHandle === 0n) {
+		return { original: null, status: Status.ModuleNotFound, target: null };
+	}
+
+	const ansiFunctionName = Buffer.from(functionName + "\0", "utf-8");
+	const functionAddress = Kernel32.GetProcAddress(moduleHandle, ptr(ansiFunctionName));
+	if (functionAddress === null) {
+		return { original: null, status: Status.FunctionNotFound, target: null };
+	}
+
+	const target = BigInt(functionAddress);
+	const result = createHook(target, detour);
+	return { original: result.original, status: result.status, target };
 }
 
 /**
@@ -209,8 +291,7 @@ export function initialize(): Status {
  * @param target Address of the hook to queue for disabling, or `null` for all hooks.
  */
 export function queueDisableHook(target: bigint | null): Status {
-	void target;
-	return Status.NotInitialized;
+	return queueHook(target, false);
 }
 
 /**
@@ -218,8 +299,7 @@ export function queueDisableHook(target: bigint | null): Status {
  * @param target Address of the hook to queue for enabling, or `null` for all hooks.
  */
 export function queueEnableHook(target: bigint | null): Status {
-	void target;
-	return Status.NotInitialized;
+	return queueHook(target, true);
 }
 
 /**

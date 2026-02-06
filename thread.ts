@@ -97,7 +97,7 @@ function findOldIp(hook: HookEntry, instructionPointer: bigint): bigint {
 function processThreadIps(
 	threadHandle: bigint,
 	hooks: HookEntry[],
-	action: "enable" | "disable",
+	action: "apply_queued" | "disable" | "enable",
 ): void {
 	contextView.setUint32(CONTEXT_FLAGS_OFFSET, CONTEXT_CONTROL, true);
 
@@ -106,10 +106,11 @@ function processThreadIps(
 	const instructionPointer = contextView.getBigUint64(CONTEXT_RIP_OFFSET, true);
 
 	for (const hook of hooks) {
-		if (hook.isEnabled === (action === "enable")) continue;
+		const enable = action === "apply_queued" ? hook.queueEnable : action === "enable";
+		if (hook.isEnabled === enable) continue;
 
 		let newIp: bigint;
-		if (action === "enable") {
+		if (enable) {
 			newIp = findNewIp(hook, instructionPointer);
 		} else {
 			newIp = findOldIp(hook, instructionPointer);
@@ -125,7 +126,7 @@ function processThreadIps(
 
 export function freeze(
 	hooks: HookEntry[],
-	action: "enable" | "disable",
+	action: "apply_queued" | "disable" | "enable",
 ): SuspendedThread[] {
 	const threadIds = enumerateThreads();
 	const suspended: SuspendedThread[] = [];
