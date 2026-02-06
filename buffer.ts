@@ -17,10 +17,15 @@ import { MAX_MEMORY_RANGE, MEMORY_BLOCK_SIZE, MEMORY_SLOT_SIZE } from "./types.t
 const MEMORY_BASIC_INFORMATION_SIZE = 48;
 
 // SYSTEM_INFO (x64): 48 bytes
+// Offset  0: wProcessorArchitecture    (WORD) + wReserved (WORD)
 // Offset  4: dwPageSize                (DWORD)
-// Offset 16: lpMinimumApplicationAddress (LPVOID, 8 bytes)
-// Offset 24: lpMaximumApplicationAddress (LPVOID, 8 bytes)
-// Offset 40: dwAllocationGranularity    (DWORD)
+// Offset  8: lpMinimumApplicationAddress (LPVOID, 8 bytes)
+// Offset 16: lpMaximumApplicationAddress (LPVOID, 8 bytes)
+// Offset 24: dwActiveProcessorMask     (DWORD_PTR, 8 bytes)
+// Offset 32: dwNumberOfProcessors      (DWORD)
+// Offset 36: dwProcessorType           (DWORD)
+// Offset 40: dwAllocationGranularity   (DWORD)
+// Offset 44: wProcessorLevel (WORD) + wProcessorRevision (WORD)
 const SYSTEM_INFO_SIZE = 48;
 
 // MEM_FREE state value from Win32
@@ -59,8 +64,8 @@ function ensureSystemInfo(): void {
 	if (allocationGranularity !== 0) return;
 	Kernel32.GetSystemInfo(siPointer);
 	allocationGranularity = siView.getUint32(40, true);
-	minimumAddress = siView.getBigUint64(16, true);
-	maximumAddress = siView.getBigUint64(24, true);
+	minimumAddress = siView.getBigUint64(8, true);
+	maximumAddress = siView.getBigUint64(16, true);
 }
 
 function findPreviousFreeRegion(address: bigint, minAddress: bigint): bigint | null {
