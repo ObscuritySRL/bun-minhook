@@ -59,6 +59,31 @@ function enableAllHooksLowLevel(enable: boolean): Status {
 	return status;
 }
 
+function setHookEnabled(target: bigint | null, enable: boolean): Status {
+	enterSpinLock();
+
+	let status: Status;
+	if (!getIsInitialized()) {
+		status = Status.NotInitialized;
+	} else if (target === null) {
+		status = enableAllHooksLowLevel(enable);
+	} else {
+		const hook = findHookEntry(target);
+		if (hook === null) {
+			status = Status.NotCreated;
+		} else if (hook.isEnabled === enable) {
+			status = enable ? Status.Enabled : Status.Disabled;
+		} else {
+			const suspended = freeze([hook], enable ? "enable" : "disable");
+			status = enableHookLowLevel(hook, enable);
+			unfreeze(suspended);
+		}
+	}
+
+	leaveSpinLock();
+	return status;
+}
+
 /**
  * Apply all queued hook enable/disable operations atomically.
  * Suspends all threads once, applies all pending changes, then resumes.
@@ -148,8 +173,7 @@ export function createHookApi(moduleName: string, functionName: string, detour: 
  * @param target Address of the hook to disable, or `null` to disable all hooks.
  */
 export function disableHook(target: bigint | null): Status {
-	void target;
-	return Status.NotInitialized;
+	return setHookEnabled(target, false);
 }
 
 /**
@@ -157,8 +181,7 @@ export function disableHook(target: bigint | null): Status {
  * @param target Address of the hook to enable, or `null` to enable all hooks.
  */
 export function enableHook(target: bigint | null): Status {
-	void target;
-	return Status.NotInitialized;
+	return setHookEnabled(target, true);
 }
 
 /**
