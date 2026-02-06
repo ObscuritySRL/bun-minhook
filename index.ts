@@ -6,6 +6,7 @@ import { toArrayBuffer } from "bun:ffi";
 import { allocateBuffer, freeBuffer, initializeBuffer, isExecutableAddress, uninitializeBuffer } from "./buffer.ts";
 import {
 	addHookEntry,
+	deleteHookEntry,
 	enableHookLowLevel,
 	enterSpinLock,
 	findHookEntry,
@@ -226,8 +227,33 @@ export function queueEnableHook(target: bigint | null): Status {
  * @param target Address of the hook to remove.
  */
 export function removeHook(target: bigint): Status {
-	void target;
-	return Status.NotInitialized;
+	enterSpinLock();
+
+	let status: Status;
+	if (!getIsInitialized()) {
+		status = Status.NotInitialized;
+	} else {
+		const hook = findHookEntry(target);
+		if (hook === null) {
+			status = Status.NotCreated;
+		} else {
+			if (hook.isEnabled) {
+				const suspended = freeze([hook], "disable");
+				status = enableHookLowLevel(hook, false);
+				unfreeze(suspended);
+			} else {
+				status = Status.Ok;
+			}
+
+			if (status === Status.Ok) {
+				freeBuffer(hook.trampolineAddress);
+				deleteHookEntry(target);
+			}
+		}
+	}
+
+	leaveSpinLock();
+	return status;
 }
 
 /**
