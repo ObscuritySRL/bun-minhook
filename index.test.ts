@@ -62,11 +62,12 @@ describe("stub return values", () => {
 		expect(result.original).toBeNull();
 	});
 
-	test("createHookApi() returns NotInitialized with null original and target", () => {
+	test("createHookApi() returns NotInitialized when not initialized", () => {
 		const result = createHookApi("kernel32.dll", "GetTickCount64", 0n);
 		expect(result.status).toBe(Status.NotInitialized);
 		expect(result.original).toBeNull();
-		expect(result.target).toBeNull();
+		// target is resolved before createHook is called, so it's non-null for valid modules
+		expect(result.target).not.toBeNull();
 	});
 
 	test("enableHook() returns NotInitialized", () => {
