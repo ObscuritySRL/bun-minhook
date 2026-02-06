@@ -1,10 +1,14 @@
 export { Status, statusToString } from "./status.ts";
 export type { Hde64Result, HookEntry, MemoryBlock, SuspendedThread, TrampolineInfo } from "./types.ts";
 
-import { initializeBuffer, uninitializeBuffer } from "./buffer.ts";
+import { toArrayBuffer } from "bun:ffi";
+
+import { allocateBuffer, freeBuffer, initializeBuffer, isExecutableAddress, uninitializeBuffer } from "./buffer.ts";
 import {
+	addHookEntry,
 	enableHookLowLevel,
 	enterSpinLock,
+	findHookEntry,
 	getHooks,
 	getIsInitialized,
 	leaveSpinLock,
@@ -13,6 +17,9 @@ import {
 } from "./hook.ts";
 import { Status } from "./status.ts";
 import { freeze, unfreeze } from "./thread.ts";
+import { createTrampoline } from "./trampoline.ts";
+import type { HookEntry } from "./types.ts";
+import { JMP_REL_SHORT_SIZE, JMP_REL_SIZE } from "./types.ts";
 
 interface CreateHookResult {
 	original: bigint | null;
@@ -67,9 +74,59 @@ export function applyQueued(): Status {
  * @returns The status code and the address of the trampoline (for calling the original function).
  */
 export function createHook(target: bigint, detour: bigint): CreateHookResult {
-	void target;
-	void detour;
-	return { original: null, status: Status.NotInitialized };
+	enterSpinLock();
+
+	let status = Status.Ok;
+	let original: bigint | null = null;
+
+	if (!getIsInitialized()) {
+		status = Status.NotInitialized;
+	} else if (!isExecutableAddress(target) || !isExecutableAddress(detour)) {
+		status = Status.NotExecutable;
+	} else if (findHookEntry(target) !== null) {
+		status = Status.AlreadyCreated;
+	} else {
+		const trampolineAddress = allocateBuffer(target);
+		if (trampolineAddress === null) {
+			status = Status.MemoryAlloc;
+		} else {
+			const trampoline = createTrampoline(target, detour, trampolineAddress);
+			if (trampoline === null) {
+				freeBuffer(trampolineAddress);
+				status = Status.UnsupportedFunction;
+			} else {
+				// Backup original bytes from target
+				const backupSize = trampoline.patchAbove
+					? JMP_REL_SIZE + JMP_REL_SHORT_SIZE
+					: JMP_REL_SIZE;
+				const backupSource = trampoline.patchAbove
+					? target - BigInt(JMP_REL_SIZE)
+					: target;
+				const backup = new Uint8Array(
+					toArrayBuffer(Number(backupSource) as never, 0, backupSize),
+				).slice();
+
+				const entry: HookEntry = {
+					backup,
+					detourAddress: trampoline.relayAddress,
+					instructionCount: trampoline.instructionCount,
+					isEnabled: false,
+					newInstructionPointers: trampoline.newInstructionPointers,
+					oldInstructionPointers: trampoline.oldInstructionPointers,
+					patchAbove: trampoline.patchAbove,
+					queueEnable: false,
+					targetAddress: target,
+					trampolineAddress,
+				};
+
+				addHookEntry(entry);
+				original = trampolineAddress;
+			}
+		}
+	}
+
+	leaveSpinLock();
+	return { original, status };
 }
 
 /**
